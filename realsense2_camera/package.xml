@@ -52,6 +52,9 @@
   <test_depend condition="$ROS_DISTRO != foxy">rosbag2_storage_default_plugins</test_depend>
   
   <exec_depend>launch_ros</exec_depend>
+  <exec_depend>realsense2_description</exec_depend>
+  <exec_depend>robot_state_publisher</exec_depend>
+  <exec_depend>xacro</exec_depend>
   <build_depend>ros_environment</build_depend>
 
   <export>

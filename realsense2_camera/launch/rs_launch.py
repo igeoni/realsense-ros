@@ -14,11 +14,14 @@
 
 """Launch realsense2_camera node."""
 import os
+import xml.etree.ElementTree as ET
 import yaml
 from launch import LaunchDescription
 import launch_ros.actions
 from launch.actions import DeclareLaunchArgument, OpaqueFunction, LogInfo
-from launch.substitutions import LaunchConfiguration
+from launch.conditions import IfCondition, UnlessCondition
+from launch.substitutions import Command, LaunchConfiguration, PathJoinSubstitution
+from launch_ros.substitutions import FindPackageShare
 
 configurable_parameters = [{'name': 'camera_name',                  'default': 'camera', 'description': 'camera unique name'},
                            {'name': 'camera_namespace',             'default': 'camera', 'description': 'namespace for camera'},
@@ -36,8 +39,10 @@ configurable_parameters = [{'name': 'camera_name',                  'default': '
                            {'name': 'enable_color',                 'default': 'true', 'description': 'enable color stream'},
                            {'name': 'rgb_camera.color_profile',     'default': '0,0,0', 'description': 'color stream profile'},
                            {'name': 'rgb_camera.color_format',      'default': 'RGB8', 'description': 'color stream format'},
+                           {'name': 'rgb_camera.color_qos',         'default': 'SENSOR_DATA', 'description': 'color image QoS'},
                            {'name': 'rgb_camera.enable_auto_exposure', 'default': 'true', 'description': 'enable/disable auto exposure for color image'},
                            {'name': 'enable_depth',                 'default': 'true', 'description': 'enable depth stream'},
+                           {'name': 'depth_module.depth_qos',       'default': 'SENSOR_DATA', 'description': 'depth image QoS'},
                            {'name': 'enable_infra',                 'default': 'false', 'description': 'enable infra0 stream'},
                            {'name': 'enable_infra1',                'default': 'false', 'description': 'enable infra1 stream'},
                            {'name': 'enable_infra2',                'default': 'false', 'description': 'enable infra2 stream'},
@@ -67,6 +72,7 @@ configurable_parameters = [{'name': 'camera_name',                  'default': '
                            {'name': 'accel_fps',                    'default': '0', 'description': "''"},
                            {'name': 'motion_fps',                   'default': '0', 'description': "'motion stream samples per second'"},
                            {'name': 'unite_imu_method',             'default': "0", 'description': '[0-None, 1-copy, 2-linear_interpolation]'},
+                           {'name': 'hold_back_imu_for_frames',     'default': 'false', 'description': 'hold IMU messages until the corresponding frame is published'},
                            {'name': 'clip_distance',                'default': '-2.', 'description': "''"},
                            {'name': 'occupancy_max_range',          'default': '2.5', 'description': "'max reliable range for occupancy raycasting in meters; cells beyond this are unknown (-1)'"},
                            {'name': 'angular_velocity_cov',         'default': '0.01', 'description': "''"},
@@ -74,12 +80,14 @@ configurable_parameters = [{'name': 'camera_name',                  'default': '
                            {'name': 'diagnostics_period',           'default': '0.0', 'description': 'Rate of publishing diagnostics. 0=Disabled'},
                            {'name': 'publish_tf',                   'default': 'true', 'description': '[bool] enable/disable publishing static & dynamic TF'},
                            {'name': 'tf_publish_rate',              'default': '0.0', 'description': '[double] rate in Hz for publishing dynamic TF'},
-                           {'name': 'pointcloud.enable',            'default': 'false', 'description': ''},
-                           {'name': 'pointcloud.stream_filter',     'default': '2', 'description': 'texture stream for pointcloud'},
+                           {'name': 'pointcloud.enable',            'default': 'true', 'description': ''},
+                           {'name': 'pointcloud__neon_.enable',      'default': LaunchConfiguration('pointcloud.enable'), 'description': 'enable NEON pointcloud filter; defaults to pointcloud.enable'},
+                           {'name': 'pointcloud.stream_filter',     'default': '0', 'description': 'texture stream for pointcloud (0: XYZ only, 2: color)'},
+                           {'name': 'pointcloud__neon_.stream_filter', 'default': LaunchConfiguration('pointcloud.stream_filter'), 'description': 'texture stream for NEON/CUDA pointcloud filter'},
                            {'name': 'pointcloud.stream_index_filter','default': '0', 'description': 'texture stream index for pointcloud'},
                            {'name': 'pointcloud.ordered_pc',        'default': 'false', 'description': ''},
                            {'name': 'pointcloud.allow_no_texture_points', 'default': 'false', 'description': "''"},
-                           {'name': 'align_depth.enable',           'default': 'false', 'description': 'enable align depth filter'},
+                           {'name': 'align_depth.enable',           'default': 'true', 'description': 'enable align depth filter'},
                            {'name': 'colorizer.enable',             'default': 'false', 'description': 'enable colorizer filter'},
                            {'name': 'decimation_filter.enable',     'default': 'false', 'description': 'enable_decimation_filter'},
                            {'name': 'rotation_filter.enable',       'default': 'false', 'description': 'enable rotation_filter'},
@@ -102,6 +110,28 @@ configurable_parameters = [{'name': 'camera_name',                  'default': '
                            {'name': 'depth_mapping_camera.occupancy_profile', 'default': '0,0,0', 'description': "'Occupancy stream profile'"},
                           ]
 
+description_parameters = [
+    {
+        'name': 'publish_robot_description',
+        'default': 'true',
+        'description': 'publish the camera URDF on /robot_description; fixed camera TFs remain enabled when false',
+    },
+    {
+        'name': 'robot_description_file',
+        'default': PathJoinSubstitution([
+            FindPackageShare('realsense2_description'),
+            'urdf',
+            'test_d436_camera.urdf.xacro',
+        ]),
+        'description': 'absolute path to the camera URDF or xacro file',
+    },
+    {
+        'name': 'robot_description_use_mesh',
+        'default': 'false',
+        'description': 'use the external camera DAE mesh in robot_description',
+    },
+]
+
 def declare_configurable_parameters(parameters):
     return [DeclareLaunchArgument(param['name'], default_value=param['default'], description=param['description']) for param in parameters]
 
@@ -117,7 +147,9 @@ def launch_setup(context, params, param_name_suffix=''):
     params_from_file = {} if _config_file == "''" else yaml_to_dict(_config_file)
 
     # Get list of supported parameters
-    supported_params = set(param['name'] for param in configurable_parameters)
+    supported_params = set(
+        param['name'] for param in configurable_parameters + description_parameters
+    )
     
     # Check for unsupported parameters in command line arguments
     # Warn for any launch arguments not in supported_params
@@ -164,7 +196,74 @@ def launch_setup(context, params, param_name_suffix=''):
             )
     ]
 
+def launch_fixed_camera_tfs(context, robot_description):
+    # Preserve the URDF mounting transforms without publishing robot_description.
+    robot = ET.fromstring(robot_description.perform(context))
+    nodes = []
+    for index, joint in enumerate(robot.findall('joint')):
+        if joint.get('type') != 'fixed':
+            continue
+        origin = joint.find('origin')
+        xyz = (origin.get('xyz', '0 0 0') if origin is not None else '0 0 0').split()
+        rpy = (origin.get('rpy', '0 0 0') if origin is not None else '0 0 0').split()
+        x, y, z = xyz
+        roll, pitch, yaw = rpy
+        nodes.append(launch_ros.actions.Node(
+            package='tf2_ros',
+            executable='static_transform_publisher',
+            name=f'realsense_fixed_joint_{index}',
+            output='screen',
+            arguments=[
+                '--x', x, '--y', y, '--z', z,
+                '--roll', roll, '--pitch', pitch, '--yaw', yaw,
+                '--frame-id', joint.find('parent').attrib['link'],
+                '--child-frame-id', joint.find('child').attrib['link'],
+            ],
+        ))
+    return nodes
+
+
 def generate_launch_description():
-    return LaunchDescription(declare_configurable_parameters(configurable_parameters) + [
-        OpaqueFunction(function=launch_setup, kwargs = {'params' : set_configurable_parameters(configurable_parameters)})
+    robot_description = Command([
+        'xacro ', LaunchConfiguration('robot_description_file'),
+        ' use_nominal_extrinsics:=false',
+        ' use_mesh:=', LaunchConfiguration('robot_description_use_mesh'),
     ])
+
+    return LaunchDescription(
+        declare_configurable_parameters(configurable_parameters) +
+        declare_configurable_parameters(description_parameters) + [
+            OpaqueFunction(
+                function=launch_setup,
+                kwargs={'params': set_configurable_parameters(configurable_parameters)},
+            ),
+            launch_ros.actions.Node(
+                package='robot_state_publisher',
+                executable='robot_state_publisher',
+                name='realsense_robot_state_publisher',
+                output='screen',
+                parameters=[{'robot_description': robot_description}],
+                condition=IfCondition(LaunchConfiguration('publish_robot_description')),
+            ),
+            OpaqueFunction(
+                function=launch_fixed_camera_tfs,
+                kwargs={'robot_description': robot_description},
+                condition=UnlessCondition(LaunchConfiguration('publish_robot_description')),
+            ),
+            launch_ros.actions.Node(
+                package='tf2_ros',
+                executable='static_transform_publisher',
+                name='head_to_realsense_base_tf',
+                arguments=[
+                    '--x', '0.0535774',#0.0535774 | 0.0373274 
+                    '--y', '0.0',
+                    '--z', '0.119476', #0.119476 | 0.045
+                    '--roll', '0.0',
+                    '--pitch', '0.0',
+                    '--yaw', '0.0',
+                    '--frame-id', 'head_link',
+                    '--child-frame-id', 'base_link',
+                ],
+            ),
+        ]
+    )
